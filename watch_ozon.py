@@ -1,5 +1,6 @@
 ﻿import argparse
 import hashlib
+import html
 import json
 import logging
 import os
@@ -119,6 +120,19 @@ TELEGRAM_UPDATES_OFFSET_FILE = Path(
         str(Path(__file__).with_name("watch_ozon.telegram_offset")),
     )
 )
+SENT_CACHE_FILE = Path(
+    os.getenv(
+        "SENT_CACHE_FILE",
+        str(Path(__file__).with_name("watch_ozon.sent_cache.json")),
+    )
+)
+ALERT_STATE_FILE = Path(
+    os.getenv(
+        "ALERT_STATE_FILE",
+        str(Path(__file__).with_name("watch_ozon.alert_state.json")),
+    )
+)
+TELEGRAM_REQUIRE_PROXY = os.getenv("TELEGRAM_REQUIRE_PROXY", "0").strip() == "1"
 TELEGRAM_MESSAGE_LIMIT = int(os.getenv("TELEGRAM_MESSAGE_LIMIT", "4000"))
 ADB_CONNECT_ENDPOINTS = [
     item.strip()
@@ -131,7 +145,9 @@ ADB_CONNECT_ENDPOINTS = [
 RECONNECT_RETRY_SEC = int(os.getenv("RECONNECT_RETRY_SEC", "10"))
 EMULATOR_READY_WAIT_SEC = int(os.getenv("EMULATOR_READY_WAIT_SEC", "90"))
 SENT_CACHE_TTL_SEC = int(os.getenv("SENT_CACHE_TTL_SEC", str(3 * 24 * 60 * 60)))
-ADB_PATH = Path(__file__).with_name("adb.exe")
+ADB_PATH = Path(__file__).with_name(
+    "adb.exe" if sys.platform == "win32" else "adb"
+)
 
 d = None
 sent_cache = {}
@@ -140,6 +156,8 @@ _telegram_session = None
 _telegram_session_lock = threading.Lock()
 _sent_cache_lock = threading.Lock()
 _emulator_state_lock = threading.Lock()
+_adb_serial_cache: str | None = None
+_adb_serial_lock = threading.Lock()
 device_io_lock = threading.RLock()
 alert_mode_lock = threading.RLock()
 active_alert_priorities = {
@@ -269,7 +287,7 @@ def expand_proxy_candidate(proxy_url: str) -> list[str]:
 
 
 def get_telegram_proxy_candidates() -> list[str | None]:
-    proxies = []
+    proxies: list[str | None] = []
 
     for value in split_env_list(TELEGRAM_PROXIES):
         proxies.extend(expand_proxy_candidate(value))
@@ -277,7 +295,9 @@ def get_telegram_proxy_candidates() -> list[str | None]:
     if TELEGRAM_PROXY:
         proxies.extend(expand_proxy_candidate(TELEGRAM_PROXY))
 
-    proxies.append(None)
+    has_explicit_proxy = bool(proxies)
+    if not (TELEGRAM_REQUIRE_PROXY and has_explicit_proxy):
+        proxies.append(None)
     return unique_preserve_order(proxies)
 
 
@@ -289,12 +309,11 @@ def build_request_proxies(proxy_url: str | None) -> dict[str, str] | None:
 
 def create_telegram_session() -> requests.Session:
     session = requests.Session()
+    # Один лимит ретраев на запрос: цикл по base_url/proxy в telegram_api
+    # сам по себе делает несколько попыток, нет смысла раздувать их ещё и тут.
     retry = Retry(
-        total=TELEGRAM_RETRIES,
-        connect=TELEGRAM_RETRIES,
-        read=TELEGRAM_RETRIES,
-        status=TELEGRAM_RETRIES,
-        backoff_factor=0.8,
+        total=1,
+        backoff_factor=0.5,
         status_forcelist=[429, 500, 502, 503, 504],
         allowed_methods=None,
         raise_on_status=False,
@@ -341,43 +360,44 @@ def telegram_api(
     session = get_telegram_session()
     errors = []
 
-    with _telegram_session_lock:
-        for target in telegram_delivery_targets():
-            base_url = target["base_url"]
-            proxy_url = target["proxy"]
-            url = f"{base_url}/bot{TELEGRAM_TOKEN}/{method}"
+    # requests.Session потокобезопасна; держать lock на весь HTTP-запрос
+    # нельзя — это сериализовало бы поток мониторинга с long-poll меню.
+    for target in telegram_delivery_targets():
+        base_url = target["base_url"]
+        proxy_url = target["proxy"]
+        url = f"{base_url}/bot{TELEGRAM_TOKEN}/{method}"
 
+        try:
+            response = session.request(
+                http_method,
+                url,
+                params=params,
+                json=json_payload,
+                proxies=build_request_proxies(proxy_url),
+                timeout=timeout_override
+                or (TELEGRAM_CONNECT_TIMEOUT_SEC, TELEGRAM_READ_TIMEOUT_SEC),
+            )
             try:
-                response = session.request(
-                    http_method,
-                    url,
-                    params=params,
-                    json=json_payload,
-                    proxies=build_request_proxies(proxy_url),
-                    timeout=timeout_override
-                    or (TELEGRAM_CONNECT_TIMEOUT_SEC, TELEGRAM_READ_TIMEOUT_SEC),
+                payload = response.json()
+            except ValueError:
+                payload = None
+
+            if not response.ok:
+                body = payload if payload is not None else response.text
+                errors.append(
+                    f"{base_url} via {describe_proxy(proxy_url)} -> HTTP {response.status_code}: {body}"
                 )
-                try:
-                    payload = response.json()
-                except ValueError:
-                    payload = None
+                continue
 
-                if not response.ok:
-                    body = payload if payload is not None else response.text
-                    errors.append(
-                        f"{base_url} via {describe_proxy(proxy_url)} -> HTTP {response.status_code}: {body}"
-                    )
-                    continue
+            if isinstance(payload, dict) and not payload.get("ok", False):
+                errors.append(
+                    f"{base_url} via {describe_proxy(proxy_url)} -> Telegram error: {payload}"
+                )
+                continue
 
-                if isinstance(payload, dict) and not payload.get("ok", False):
-                    errors.append(
-                        f"{base_url} via {describe_proxy(proxy_url)} -> Telegram error: {payload}"
-                    )
-                    continue
-
-                return payload
-            except RequestException as error:
-                errors.append(f"{base_url} via {describe_proxy(proxy_url)} -> {error}")
+            return payload
+        except RequestException as error:
+            errors.append(f"{base_url} via {describe_proxy(proxy_url)} -> {error}")
 
     error_text = "\n".join(f"- {item}" for item in errors) or "- нет доступных способов доставки"
     raise RuntimeError(f"Не удалось доставить запрос в Telegram:\n{error_text}")
@@ -474,8 +494,18 @@ def print_json_block(title: str, payload):
 
 
 def debug_telegram():
+    if not telegram_configured():
+        print(
+            "Telegram не настроен: задайте TELEGRAM_TOKEN и TELEGRAM_CHAT_ID в .env"
+        )
+        return
     print(f"CHAT_ID: {CHAT_ID}")
-    print(f"Токен: {TELEGRAM_TOKEN[:8]}...{TELEGRAM_TOKEN[-4:]}")
+    token_preview = (
+        f"{TELEGRAM_TOKEN[:8]}...{TELEGRAM_TOKEN[-4:]}"
+        if len(TELEGRAM_TOKEN) > 12
+        else "***"
+    )
+    print(f"Токен: {token_preview}")
     print("Telegram API endpoints:")
     for base_url in get_telegram_api_bases():
         print(f"- {base_url}")
@@ -558,10 +588,57 @@ def active_alerts_text() -> str:
     return "Активные сигналы: " + ", ".join(f"#{priority}" for priority in priorities)
 
 
+def _save_alert_state_locked():
+    # alert_mode_lock должен быть взят вызывающей стороной.
+    try:
+        tmp = ALERT_STATE_FILE.with_suffix(ALERT_STATE_FILE.suffix + ".tmp")
+        payload = {"priorities": sorted(active_alert_priorities)}
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, ALERT_STATE_FILE)
+    except Exception as error:
+        log.warning("Не удалось сохранить состояние сигналов: %s", error)
+
+
+def load_alert_state():
+    try:
+        raw = ALERT_STATE_FILE.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return
+    except Exception as error:
+        log.warning("Не удалось прочитать состояние сигналов: %s", error)
+        return
+
+    try:
+        data = json.loads(raw)
+    except ValueError as error:
+        log.warning("Состояние сигналов содержит невалидный JSON: %s", error)
+        return
+
+    if not isinstance(data, dict):
+        return
+    raw_priorities = data.get("priorities")
+    if not isinstance(raw_priorities, list):
+        return
+
+    parsed: set[int] = set()
+    for item in raw_priorities:
+        try:
+            value = int(item)
+        except (TypeError, ValueError):
+            continue
+        if value in {1, 2, 3}:
+            parsed.add(value)
+
+    with alert_mode_lock:
+        active_alert_priorities.clear()
+        active_alert_priorities.update(parsed)
+
+
 def set_active_alert_priorities(priorities: set[int]):
     with alert_mode_lock:
         active_alert_priorities.clear()
         active_alert_priorities.update(priority for priority in priorities if priority in {1, 2, 3})
+        _save_alert_state_locked()
 
 
 def signal_rules_text() -> str:
@@ -588,6 +665,7 @@ def ensure_device():
 def reset_device_connection():
     global d
     d = None
+    invalidate_adb_serial()
 
 
 def adb_cli_path() -> str:
@@ -605,6 +683,8 @@ def list_adb_devices() -> list[str]:
             check=True,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
         )
     except Exception:
@@ -627,11 +707,19 @@ def try_adb_connect(endpoint: str):
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=15,
     )
 
 
-def ensure_adb_device():
+def invalidate_adb_serial():
+    global _adb_serial_cache
+    with _adb_serial_lock:
+        _adb_serial_cache = None
+
+
+def _resolve_adb_serial() -> str:
     preferred_serial = os.getenv("ANDROID_SERIAL", "").strip()
     devices = list_adb_devices()
     if preferred_serial and preferred_serial in devices:
@@ -649,11 +737,9 @@ def ensure_adb_device():
         if preferred_serial and preferred_serial in devices:
             return preferred_serial
         if devices and not preferred_serial:
-            os.environ["ANDROID_SERIAL"] = devices[0]
             return devices[0]
 
     if devices and not preferred_serial:
-        os.environ["ANDROID_SERIAL"] = devices[0]
         return devices[0]
 
     if preferred_serial:
@@ -661,6 +747,17 @@ def ensure_adb_device():
             f"ADB не видит указанный android device/emulator: {preferred_serial}"
         )
     raise DeviceUnavailableError("ADB не видит android device/emulator")
+
+
+def ensure_adb_device():
+    global _adb_serial_cache
+    with _adb_serial_lock:
+        if _adb_serial_cache:
+            return _adb_serial_cache
+    serial = _resolve_adb_serial()
+    with _adb_serial_lock:
+        _adb_serial_cache = serial
+    return serial
 
 
 def reconnect_device():
@@ -714,6 +811,8 @@ def run_adb_command(*args: str, timeout: int = 15, retries: int = 1):
                 check=True,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
             )
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, DeviceUnavailableError) as error:
@@ -899,7 +998,9 @@ def extract_texts(xml: str) -> list[str]:
         root = ET.fromstring(xml)
         return [node.attrib["text"] for node in root.iter() if node.attrib.get("text")]
     except ET.ParseError:
-        return re.findall(r'text="([^"]+)"', xml)
+        # Резервный путь: декодируем XML entities, иначе тексты с
+        # кавычками/амперсандами потеряются или превратятся в "&amp;".
+        return [html.unescape(item) for item in re.findall(r'text="([^"]*)"', xml)]
 
 
 def strip_process_suffix(text: str) -> str:
@@ -1273,14 +1374,54 @@ def write_updates_offset(offset: int):
     TELEGRAM_UPDATES_OFFSET_FILE.write_text(str(offset), encoding="utf-8")
 
 
+def load_sent_cache():
+    try:
+        raw = SENT_CACHE_FILE.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return
+    except Exception as error:
+        log.warning("Не удалось прочитать sent_cache: %s", error)
+        return
+
+    try:
+        data = json.loads(raw)
+    except ValueError as error:
+        log.warning("Sent_cache содержит невалидный JSON: %s", error)
+        return
+
+    cutoff = time.time() - SENT_CACHE_TTL_SEC
+    if isinstance(data, dict):
+        with _sent_cache_lock:
+            for key, ts in data.items():
+                try:
+                    ts_value = float(ts)
+                except (TypeError, ValueError):
+                    continue
+                if ts_value >= cutoff:
+                    sent_cache[str(key)] = ts_value
+
+
+def _save_sent_cache_locked():
+    # _sent_cache_lock должен быть взят вызывающей стороной.
+    try:
+        tmp = SENT_CACHE_FILE.with_suffix(SENT_CACHE_FILE.suffix + ".tmp")
+        tmp.write_text(json.dumps(sent_cache, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, SENT_CACHE_FILE)
+    except Exception as error:
+        log.warning("Не удалось сохранить sent_cache: %s", error)
+
+
 def prune_sent_cache():
     with _sent_cache_lock:
         if not sent_cache:
             return
         cutoff = time.time() - SENT_CACHE_TTL_SEC
         expired_keys = [key for key, ts in sent_cache.items() if ts < cutoff]
+        if not expired_keys:
+            return
         for key in expired_keys:
             sent_cache.pop(key, None)
+        _save_sent_cache_locked()
 
 
 def has_sent_card(card_key: str) -> bool:
@@ -1291,6 +1432,7 @@ def has_sent_card(card_key: str) -> bool:
 def mark_card_sent(card_key: str):
     with _sent_cache_lock:
         sent_cache[card_key] = time.time()
+        _save_sent_cache_locked()
 
 
 def is_emulator_down_reported() -> bool:
@@ -1378,27 +1520,42 @@ def handle_bot_command(command: str):
         )
         return
     if command in {"scan", "hot", "priority"}:
-        try:
-            cards = current_scan_cards(command)
-            if not cards:
-                log.info("Ручная проверка: подходящих сигналов нет")
-                return
-            title = (
-                f"Подходящие сигналы ({active_alerts_text()})"
-                if command == "scan"
-                else "Горячие смены"
-                if command == "hot"
-                else "Приоритетные смены"
-            )
-            send_tg_quiet(
-                format_cards_message(title, cards),
-                reply_markup=MAIN_MENU_KEYBOARD,
-            )
-        except Exception as error:
-            send_tg_quiet(
-                f"Не удалось прочитать экран Android: {error}",
-                reply_markup=MAIN_MENU_KEYBOARD,
-            )
+        # Скан блокирует device_io_lock на несколько секунд (свайпы по экрану).
+        # Запускаем в отдельном потоке, чтобы long-poll Telegram-меню
+        # продолжал принимать новые команды.
+        def run_scan():
+            try:
+                cards = current_scan_cards(command)
+                if not cards:
+                    send_tg_safe("Подходящих сигналов сейчас нет.")
+                    log.info("Ручная проверка: подходящих сигналов нет")
+                    return
+                title = (
+                    f"Подходящие сигналы ({active_alerts_text()})"
+                    if command == "scan"
+                    else "Горячие смены"
+                    if command == "hot"
+                    else "Приоритетные смены"
+                )
+                send_tg_quiet(
+                    format_cards_message(title, cards),
+                    reply_markup=MAIN_MENU_KEYBOARD,
+                )
+            except Exception as scan_error:
+                log.exception("Ошибка ручной проверки")
+                try:
+                    send_tg_quiet(
+                        f"Не удалось прочитать экран Android: {scan_error}",
+                        reply_markup=MAIN_MENU_KEYBOARD,
+                    )
+                except Exception:
+                    pass
+
+        threading.Thread(
+            target=run_scan,
+            name=f"watch-ozon-scan-{command}",
+            daemon=True,
+        ).start()
         return
 
     send_tg_quiet(
@@ -1591,22 +1748,43 @@ def run_monitor_loop():
             time.sleep(CHECK_EVERY_SEC)
 
 
+def _supervised(target, name: str):
+    def wrapper():
+        try:
+            target()
+        except BaseException as error:
+            log.exception("Поток %s завершился аварийно", name)
+            try:
+                send_tg_safe(f"Поток {name} упал: {error}")
+            except Exception:
+                pass
+    return wrapper
+
+
 def run_combined_service():
     monitor_thread = threading.Thread(
-        target=run_monitor_loop,
+        target=_supervised(run_monitor_loop, "watch-ozon-monitor"),
         name="watch-ozon-monitor",
         daemon=True,
     )
     menu_thread = threading.Thread(
-        target=run_telegram_menu_loop,
+        target=_supervised(run_telegram_menu_loop, "watch-ozon-telegram-menu"),
         name="watch-ozon-telegram-menu",
         daemon=True,
     )
     monitor_thread.start()
     menu_thread.start()
 
+    monitor_warned = False
+    menu_warned = False
     try:
         while monitor_thread.is_alive() or menu_thread.is_alive():
+            if not monitor_thread.is_alive() and not monitor_warned:
+                log.warning("Поток мониторинга остановлен")
+                monitor_warned = True
+            if not menu_thread.is_alive() and not menu_warned:
+                log.warning("Поток Telegram-меню остановлен")
+                menu_warned = True
             time.sleep(1)
     except KeyboardInterrupt:
         log.info("Остановлено пользователем")
@@ -1658,6 +1836,8 @@ def build_parser():
 
 def main():
     configure_console()
+    load_sent_cache()
+    load_alert_state()
     parser = build_parser()
     args = parser.parse_args()
     try:
